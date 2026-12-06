@@ -448,3 +448,33 @@ TensorRegistry parse_safetensors_header(const std::string &file_path)
     // parse json to tensor registry
     return parse_json(json, data_region_start);
 }
+
+// unified mapped parser
+TensorRegistry parse_safetensors_mapped(const uint8_t *file_data, size_t file_size)
+{
+    // sanity check
+    if (file_size < 8)
+        throw std::runtime_error("file too small to be safetensor file");
+
+    // read header_n from first 8 bytes
+    // data_[0..7] is little-endian uint64 so just memcpy it out
+    // no ifstream, no seekg, no read() call!
+    uint64_t header_n = 0;
+    std::memcpy(&header_n, file_data, sizeof(uint64_t));
+    if (header_n == 0 || header_n > 265ULL * 1024 * 1024)
+        throw std::runtime_error("implausible header size: " + std::to_string(header_n));
+    if (8 + header_n > file_size)
+        throw std::runtime_error("the header claims to extend beyond file size");
+
+    // now to build a json string directly from mapped bytes
+    // data_[8....8+header_n] is the json point tsring view at it
+    // zero copy: no std::string allocation needed for parsing
+    const char *json_start = reinterpret_cast<const char *>(file_data + 8);
+    std::string json(json_start, header_n); // one alloc for the scanner
+
+    // now compute data region start
+    const uint64_t data_region_start = 8 + header_n;
+
+    // now parse the json to tensorregistry
+    return parse_json(json, data_region_start);
+}

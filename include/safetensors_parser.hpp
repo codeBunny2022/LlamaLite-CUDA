@@ -126,4 +126,4 @@ struct TensorRegistry{
 
 // parser ------- top level entry position
 TensorRegistry parse_safetensors_header(const std::string& filepath);
-// TensorRegistry parse_safetensors_mapped(const uint8_t* file_data, size_t file_size);
+TensorRegistry parse_safetensors_mapped(const uint8_t* file_data, size_t file_size);
