@@ -3,7 +3,6 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <cassert>
 #include <cstring>
 #include <cctype>
 #include <numeric> // std::accumulate

@@ -1,0 +1,28 @@
+# chirag building in public
+
+i started with writing the code to scan safetensors files
+a safetensors file is 8 bytes of header length, little endian uint64, then the json header, then the raw tensor bytes
+i did not pull in a json library. i wrote a cursor scanner over that json. it skips whitespace, expects a character, scans strings including the usual escapes, scans integers, and can skip a value i do not care about so unknown keys do not throw the cursor off
+
+then i pick up each tensor object eg {"dtype":"F32","shape":[x,y],"data_offsets":[a,b]} and save it in a TensorInfo
+the field in data_offsets those two numbers are relative to the start of the byte region, so i add 8 + the header length and store absolute offset_start and offset_end
+dtype, shape, and those offsets are what i keep. a block named __metadata__ is skipped
+dtype is an enum: F64 F32 F16 BF16 I64 I32 I16 I8 U8 BOOL, and F8 is on the enum for later. there is a bytes-per-element helper and a string to enum map
+TensorInfo also has element count, byte size from the two offsets, and rank. i sketched a check that the byte span should match shape times the dtype width. the parser warns if that fails and still inserts the tensor
+
+all of those go into a TensorRegistry i defined
+it is an unordered_map by tensor name, plus a vector of names in insertion order so i can walk the file in the order it was written
+insert, size, contains, get
+
+two ways into the parser
+parse_safetensors_header opens the file with ifstream, reads the 8 byte length, refuses a header that is empty or over 256MB, reads the json, then parses it
+parse_safetensors_mapped does the same parse from a pointer and a length. the first 8 bytes are memcpy'd out, the json is taken from the bytes after that. the scanner still gets its own string of the header. the tensor payload is not copied in this step
+
+i mapped the file so i can point at a tensor without copying the whole weight blob into a new buffer. that is the step before a gpu copy
+MappedFile is split on the os because the calls are different
+windows uses CreateFileA, GetFileSizeEx, CreateFileMappingA, MapViewOfFile, and unmap plus CloseHandle in the destructor
+linux uses open, fstat, mmap with PROT_READ and MAP_PRIVATE, and munmap plus close in the destructor
+copy is deleted. move hands the mapping off
+data() and size() are the mapped range
+tensor_ptr takes a TensorInfo, checks offset_end against the file size, and returns a typed pointer at data + offset_start. that pointer still addresses the mapped file
+
