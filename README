@@ -26,3 +26,21 @@ copy is deleted. move hands the mapping off
 data() and size() are the mapped range
 tensor_ptr takes a TensorInfo, checks offset_end against the file size, and returns a typed pointer at data + offset_start. that pointer still addresses the mapped file
 
+next i wrote DeviceTensor so one tensor can live in gpu memory
+it owns a single cudaMalloc. the pointer inside is void* so the class itself does not care about dtype. data<T>() casts it when i ask. raw() hands back the void*
+the constructor takes a TensorInfo and a MappedFile. it checks offset_end against the file size and refuses a tensor whose byte size is 0. then cudaMalloc for byte_size, then cudaMemcpy host to device from mf.data() + offset_start. that is the dma over pcie, from the mapped pages into vram
+there is a second constructor that also takes a cuda stream and uses cudaMemcpyAsync, so the copy can run on that stream while the cpu keeps going. it does not pin the pages itself. the comment is for when the host memory is already pinned
+CUDA_CHECK wraps those calls. if the status is not cudaSuccess it throws a std::string with the cuda error, the call, the file and the line. i do not use that macro in the destructor, because a throw while the stack is already unwinding is std::terminate
+the destructor calls cudaFree and only prints a warning if it fails
+copy is deleted so two objects cannot both free the same pointer. move hands d_ptr_ over and sets the old one to null
+info(), name(), dtype(), numel() and rank() just forward to the TensorInfo
+print_first_n copies the first n elements back to the host and prints them. f32, bf16, i32 and i8 are decoded. anything else prints a question mark
+
+bf16 on the cpu is a raw uint16. bf16_to_f32 shifts those 16 bits into the top of a uint32 and memcpy's that into a float, because bf16 is just f32 with the low 16 bits cut off. f32_to_bf16 keeps the top 16. f16_to_f32 copies the bits into a __half and calls __half2float
+
+then i started the matmul kernels in kernels/gemm.cu. all three are float, row major, and one thread owns one element of C
+the naive one is C[M,N] = A[M,K] times B[K,N]. A walks consecutive in k. B walks with stride N, so that side misses cache
+the pytorch one is C[M,N] = A[M,K] times W[N,K]. that is nn.Linear, Y = X @ W.T, because the weight is stored already transposed. both A and W walk consecutive in k
+the tiled one uses 16 by 16 shared memory tiles of A and of W. each thread loads one element, writes 0 if the index is past the matrix, then __syncthreads, then an unrolled partial dot, then syncs again before the next tile. if a bias pointer is passed it adds bias[col] in the register. the store into C is still written as == so it compares and does not write the result yet
+i only wrote host launchers for the pytorch kernel and the tiled one. block is 16 by 16, the grid is ceil(N/16) by ceil(M/16), and they take a stream. the naive kernel is there but nothing launches it
+
