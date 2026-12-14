@@ -207,6 +207,7 @@ public:
     const std::string &name() const { return info_.name; }
     DType dtype() const { return info_.dtype; }
     int64_t numel() const { return info_.num_elements(); }
+    uint64_t byte_size() const { return info_.byte_size(); }
     size_t rank() const { return info_.rank(); }
 
     // debug download first N elements back to CPU and print
