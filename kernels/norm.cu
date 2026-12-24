@@ -9,6 +9,10 @@
 #include "../include/norm.cuh"
 #include "../include/device_tensor.cuh"
 
+// here are defintaion of newly added reg_cache logic in pass 1 and 2 of layernorm kernel
+static constexpr int REG_CACHE_MAX_D = 128;                // cache registers when D<=this
+static constexpr int MAX_REG_ELEMS = REG_CACHE_MAX_D / 32; // = 4 per thread
+
 // layer norm kernel grid (M,1) that is one block per token row and block(32,1)one warp per block
 // the reaon to keep 1 warp per block is
 // for D=128 each thread handles 128/32=4 elements
@@ -21,7 +25,8 @@
 // pass 1 (load for stats): thread lane loads x[rows,lane],x[row,lane+32], x[row,lane+64, x[row,lane+96]] -> 4 floats
 // pass 2 (normalise): same access pattern, writes to output
 // both passes are perfectly coalsced (32 consecutive threads, stride 1)
-
+template <bool USE_REG_CACHE>
+// this template param ablove will be true for D <= 128  and false for D >128 (at this the pass 2 hits l1,2)
 __global__ void layernorm_kernel(
     const float *__restrict__ input, // [M,D] input
     float *__restrict__ output,      // [M,D] output
@@ -57,11 +62,32 @@ __global__ void layernorm_kernel(
     // for d=128: 4 iterations (cols 0,32,64,96 for lane 0)
     // for d=768: 24 iteraions (BERT-base)
     // for d=4096: 128 iterations (Llama-3-8B) - see multi-warp note below
-    for (int col = lane; col < D; col += 32)
+
+    // ----------------------------------------------------------
+    // i have made changes in pass 1 and in pass 2 below because pass 1 loaded x_row[col] and pass 2 loads it again so for pass 2 i instead hold the floats in local register array
+    // now pass 2 will hit this register rather than load instruction
+
+    float reg_x[MAX_REG_ELEMS];
+    if constexpr (USE_REG_CACHE)
     {
-        float x = x_row[col];
-        local_sum += x;
-        local_sum_sq += x * x; // compiler uses ffma: x*x+local_sum_sq
+#pragma unroll
+        for (int i = 0; i < MAX_REG_ELEMS; ++i)
+        {
+            int col = lane + i * 32;
+            float x = (col < D) ? x_row[col] : 0.0f;
+            reg_x[i] = x;
+            local_sum += x;
+            local_sum_sq += x * x;
+        }
+    }
+    else
+    {
+        for (int col = lane; col < D; col += 32)
+        {
+            float x = x_row[col];
+            local_sum += x;
+            local_sum_sq += x * x; // compiler uses ffma: x*x+local_sum_sq
+        }
     }
 
     // warp reduction: sum and sum_sq simultaneously
@@ -76,7 +102,18 @@ __global__ void layernorm_kernel(
     // rsqrtf is approx 4 ulp accurate, which is sufficient for layernorm
 
     float mean = local_sum / float(D);
+
+    // need some space here :)
+    // actually there is a critical bug here the catastrophic cancellation we call it
+    // in konig formula in fp32, if mean is really large (approx say 1000) and variance is tiny (approx say 1e-5) both these terms will round to same fp32 value
+    // and their difference can be small negative number eg -1e-7f due to rounding
+    // then without fmaxf: rsqrt(-1e-7f + 1e-5f) is fine BUT
+    //                     rsqrt(-1e-7f + 1e-5f) = rsqrtf(negative) =NAN!
+    // fmaxf(0.0f,variance) clamps any negative result to 0 and then rsqrtf(0.0f +eps) = rsqrtf(eps) - a large but finite number
+    // the output will be large but not NAN and this will preserve the stability
+
     float variance = (local_sum_sq / (float)D) - (mean * mean);
+    variance = fmaxf(0.0f, variance); // fmaxf to clamp to non-negative value
     float inv_std = rsqrtf(variance + eps);
 
     // now i normalise scale shift
@@ -85,17 +122,41 @@ __global__ void layernorm_kernel(
     // the compiler fuses (x-mean)*inv_std*gamma+beta into 2 fma :t=(x-mean)*inv_std; y=t* gamma+beta
     // memory access:same stride-32 pattern as pass1 -> coalsced reads/writes
 
-    for (int col = lane; col < D; col += 32)
-    {
-        float x = x_row[col];
-        float g = gamma[col];
-        float b = beta[col];
+    // for (int col = lane; col < D; col += 32)
+    // {
+    //     float x = x_row[col];
+    //     float g = gamma[col];
+    //     float b = beta[col];
 
-        // fused: y=(x-mean) *inv_std*gamma+beta
-        // first normalise -> t=(x-mean)*inv_std
-        // second affine-> y=t*gamma+beta (ffma)
-        float t = (x - mean) * inv_std;
-        y_row[col] = __fmaf_rn(t, g, b); // t*g+b is 1 ffma
+    //     // fused: y=(x-mean) *inv_std*gamma+beta
+    //     // first normalise -> t=(x-mean)*inv_std
+    //     // second affine-> y=t*gamma+beta (ffma)
+    //     float t = (x - mean) * inv_std;
+    //     y_row[col] = __fmaf_rn(t, g, b); // t*g+b is 1 ffma
+    // }
+
+    if constexpr (USE_REG_CACHE)
+    {
+#pragma unroll
+        for (int i = 0; i < MAX_REG_ELEMS; ++i)
+        {
+            int col = lane + i * 32;
+            if (col < D)
+            {
+                float x = reg_x[i];
+                float t = (x - mean) * inv_std;
+                y_row[col] = __fmsf_rn(t, gamma[col], beta[col]);
+            }
+        }
+    }
+    else
+    {
+        for (int col = lane; col < D; col += 32)
+        {
+            float x = x_row[col];
+            float t = (x - mean) * inv_std;
+            y_row[col] = __fmaf_rn(t, gamma[col], beta[col]);
+        }
     }
 }
 
@@ -106,7 +167,7 @@ __global__ void layernorm_kernel(
 // it is used in llama 1,2,3, mistral and phi3 too
 // overall rms norm has 30 % less operations than layernorm while still matching the quality empharically on llms
 // and helps in faster inference as compared tyo layernorm
-
+template <bool USE_REG_CACHE>
 __global__ void rmsnorm_kernel(
     const float *__restrict__ input, // [M,D] input
     float *__restrict__ output,      // [M,D] output
@@ -129,11 +190,24 @@ __global__ void rmsnorm_kernel(
     // pass 1: rmsnorm only needs sum(x^2) this saves 1 accumulator register and 1 addition per element vs layernorm
 
     float local_sum_sq = 0.0f;
-
-    for (int col = lane; col < D; col += 32)
+    if constexpr (USE_REG_CACHE)
     {
-        float x = x_row[col];
-        local_sum_sq += x * x; // compiler uses ffma: x*x+local_sum_sq
+#pragma unroll
+        for (int i = 0; i < MAX_REG_ELEMS; ++i)
+        {
+            int col = lane + i * 32;
+            float x = (col < D) ? x_row[col] : 0.0f;
+            reg_x[i] = x;
+            local_sum_sq += x * x;
+        }
+    }
+    else
+    {
+        for (int col = lane; col < D; col += 32)
+        {
+            float x = x_row[col];
+            local_sum_sq += x * x; // compiler uses ffma: x*x+local_sum_sq
+        }
     }
 
     // single warp reduction (just 5 shuffles not 10 like layernorm)
@@ -143,18 +217,30 @@ __global__ void rmsnorm_kernel(
     // ms=mean square
     // inv_rms = 1/ sqrt(ms+ epsilon)
 
-    float ms = local_sum_sq / float(D);
+    float ms = fmaxf(0.0f, local_sum_sq / (float)D); // clamped ms before rsqrtf
     float inv_rms = rsqrtf(ms + eps);
 
     // pass 2: scale
     // y_j = x_j* inv_rms * y_j
     // no beta, no mean substraction (1 fmul per element) vs (2 fmas in LN)
-
-    for (int col = lane; col < D; col += 32)
+    if constexpr (USE_REG_CACHE)
     {
-        float x = x_row[col];
-        float g = gamma[col];
-        y_row[col] = x * inv_rms * g; // t*g+b is 1 ffma
+#pragma unroll
+        for (int i = 0; i < MAX_REG_ELEMS; ++i)
+        {
+            int col = lane + i * 32;
+            if (col < D)
+            {
+                y_row[col] = reg_x[i] * inv_rms * gamma[col];
+            }
+        }
+    }
+    else
+    {
+        for (int col = lane; col < D; col += 32)
+        {
+            y_row[col] = x_row[col] * inv_rms * gamma[col]; // t*g+b is 1 ffma
+        }
     }
 }
 
@@ -250,16 +336,15 @@ __global__ void layernorm_multiwarp_kernel(
     // compute statistics
     float mean = total_sum / (float)D;
     float variance = (total_sum_sq / (float)D) - (mean * mean);
+    variance = fmaxf(0.0f, variance); // clamped variance here before rsqrtf
     float inv_std = rsqrtf(variance + eps);
 
     // normalize
     for (int col = warp_id * 32 + lane; col < D; col += WARPS_PER_ROW * 32)
     {
         float x = x_row[col];
-        float g = gamma[col];
-        float b = beta[col];
         float t = (x - mean) * inv_std;
-        y_row[col] = __fmaf_rn(t, g, b);
+        y_row[col] = __fmaf_rn(t, gamma[col], beta[col]);
     }
 }
 
@@ -295,6 +380,7 @@ __global__ void layernorm_inplace_kernel(
 
     float mean = local_sum / float(D);
     float variance = (local_sum_sq / (float)D) - (mean * mean);
+    variance = fmaxf(0.0f, variance);
     float inv_std = rsqrtf(variance + eps);
 
     for (int col = lane; col < D; col += 32)
@@ -366,24 +452,37 @@ void launch_layernorm(
     int warps = choose_warps(D);
     dim3 block(warps * 32, 1);
     dim3 grid(M, 1);
-    switch (warps)
+
+    if (warps == 1)
     {
-    case 1:
-        layernorm_kernel<<<grid, block, 0, stream>>>(
-            d_input, d_output, d_gamma, d_beta, M, D, eps);
-        break;
-    case 2:
-        layernorm_multiwarp_kernel<2><<<grid, block, 0, stream>>>(
-            d_input, d_output, d_gamma, d_beta, M, D, eps);
-        break;
-    case 4:
-        layernorm_multiwarp_kernel<4><<<grid, block, 0, stream>>>(
-            d_input, d_output, d_gamma, d_beta, M, D, eps);
-        break;
-    case 8:
-        layernorm_multiwarp_kernel<8><<<grid, block, 0, stream>>>(
-            d_input, d_output, d_gamma, d_beta, M, D, eps);
-        break;
+        if (D <= REG_CACHE_MAX_D)
+        {
+            layernorm_kernel<true><<<grid, block, 0, stream>>>(
+                d_input, d_output, d_gamma, d_beta, M, D, eps);
+        }
+        else
+        {
+            layernorm_kernel<false><<<grid, block, 0, stream>>>(
+                d_input, d_output, d_gamma, d_beta, M, D, eps);
+        }
+    }
+    else
+    {
+        switch (warps)
+        {
+        case 2:
+            layernorm_multiwarp_kernel<2><<<grid, block, 0, stream>>>(
+                d_input, d_output, d_gamma, d_beta, M, D, eps);
+            break;
+        case 4:
+            layernorm_multiwarp_kernel<4><<<grid, block, 0, stream>>>(
+                d_input, d_output, d_gamma, d_beta, M, D, eps);
+            break;
+        case 8:
+            layernorm_multiwarp_kernel<8><<<grid, block, 0, stream>>>(
+                d_input, d_output, d_gamma, d_beta, M, D, eps);
+            break;
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -398,8 +497,18 @@ void launch_rmsnorm(
 {
     dim3 block(32, 1);
     dim3 grid(M, 1);
-    rmsnorm_kernel<<<grid, block, 0, stream>>>(
-        d_input, d_output, d_gamma, M, D, eps);
+
+    // same here dispatch on D for register cache
+    if (D <= REG_CACHE_MAX_D)
+    {
+        rmsnorm_kernel<true><<<grid, block, 0, stream>>>(
+            d_input, d_output, d_gamma, M, D, eps);
+    }
+    else
+    {
+        rmsnorm_kernel<false><<<grid, block, 0, stream>>>(
+            d_input, d_output, d_gamma, M, D, eps);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
