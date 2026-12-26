@@ -1,6 +1,6 @@
 # LlamaLite-CUDA
 
-A CUDA inference path built from the file up. A `.safetensors` checkpoint is memory-mapped, parsed by a hand-written scanner, and each tensor is copied into its own device allocation. On top of that sit the matrix-multiply kernels and the activation kernels the layers call.
+A CUDA inference path built from the file up. A `.safetensors` checkpoint is memory-mapped, parsed by a hand-written scanner, and each tensor is copied into its own device allocation. On top of that sit the matrix multiplies, the activations, the normalisation kernels, flash attention, a static KV cache with its decode-step attention, and the embedding lookup and argmax at the two ends of a forward pass.
 
 The pieces below are the ones in the tree today.
 
@@ -12,6 +12,10 @@ The pieces below are the ones in the tree today.
   <a href="#model-weights">Model weights</a> ·
   <a href="#gemm">GEMM</a> ·
   <a href="#activations">Activations</a> ·
+  <a href="#normalisation">Normalisation</a> ·
+  <a href="#flash-attention">Flash attention</a> ·
+  <a href="#kv-cache-and-decode-attention">KV cache</a> ·
+  <a href="#embedding-and-argmax">Embedding and argmax</a> ·
   <a href="#author-narration">Author narration</a>
 </p>
 
@@ -27,6 +31,12 @@ The pieces below are the ones in the tree today.
 | `kernels/gemm.cu` | Naive, PyTorch-layout, tiled, and WMMA GEMM |
 | `include/activations.cuh` | Device GELU, SiLU, and the `Activation` enum |
 | `kernels/activations.cu` | `float4` GELU, SiLU, residual add, fused residual+GELU |
+| `include/norm.cuh` | Warp shuffle reductions and the norm launcher declarations |
+| `kernels/norm.cu` | LayerNorm and RMSNorm, single warp, multi-warp, and in place |
+| `kernels/flash_attention.cu` | Tiled attention with online softmax, causal as a template |
+| `include/kv_cache.cuh` | Static `[L, B, H, S_max, d]` KV cache owned on the GPU |
+| `kernels/kv_cache.cu` | KV append and single-token decode attention |
+| `kernels/embedding_argmax.cu` | Embedding sum and the greedy argmax over the vocabulary |
 
 ## Load path
 
@@ -39,6 +49,10 @@ flowchart LR
   weights --> device["DeviceTensor in VRAM"]
   device --> gemm["GEMM kernels"]
   device --> act["activation kernels"]
+  device --> norm["norm kernels"]
+  device --> attn["flash attention"]
+  device --> emb["embedding and argmax"]
+  attn --> kv["KV cache and decode attention"]
 ```
 
 A safetensors file is an 8-byte little-endian header length, then a JSON header, then the raw tensor bytes. `data_offsets` in that JSON are relative to the first payload byte. The parser adds `8 + header length` and stores absolute `offset_start` and `offset_end`.
@@ -245,6 +259,156 @@ flowchart LR
   gelu --> out["out float4"]
 ```
 
+## Normalisation
+
+`include/norm.cuh` carries two warp shuffle reductions, and every norm kernel is built on them.
+
+`warp_reduce_sum` is a butterfly over `__shfl_xor_sync` with the full `0xffffffff` mask. Five steps, offsets 16 down to 1, and at the end every one of the 32 lanes holds the identical total. There is no shared memory and no `__syncthreads` in it.
+
+`warp_reduce_sum2` carries a sum and a sum of squares through the same five-step butterfly, which is what a mean and a variance need together.
+
+```mermaid
+flowchart TB
+  l16["offset 16"] --> l8["offset 8"] --> l4["offset 4"] --> l2["offset 2"] --> l1["offset 1"] --> done["every lane holds the total"]
+```
+
+`kernels/norm.cu` puts one warp on one token row. The grid is `(M, 1)`, one block per row, and the block is 32 threads. A lane walks its row with stride 32, so both passes are coalesced.
+
+<details open>
+<summary>LayerNorm</summary>
+
+`layernorm_kernel` is a template on `bool USE_REG_CACHE`.
+
+Pass one accumulates `sum` and `sum of squares` in a single read of the row, and the variance comes from `E[x^2] - E[x]^2`. Both totals are reduced at once with `warp_reduce_sum2`, so every lane computes the same mean and the same `inv_std` without a broadcast.
+
+The variance is clamped with `fmaxf(0.0f, variance)` before `rsqrtf`. In fp32 a large mean against a tiny variance can leave that subtraction slightly negative, and `rsqrtf` of a negative number is NaN. The clamp turns the worst case into `rsqrtf(eps)`, which is large but finite.
+
+When `D <= 128` the register cache path keeps each lane's four elements in a local array during pass one, so pass two reads registers instead of loading the row a second time. Above that the plain stride-32 loop reloads, and those reads come back through cache.
+
+The epilogue is `t = (x - mean) * inv_std`, then one fused multiply-add against `gamma` and `beta`.
+
+</details>
+
+<details open>
+<summary>RMSNorm</summary>
+
+`rmsnorm_kernel` drops the mean subtraction and `beta`. It accumulates only the sum of squares, so it needs one `warp_reduce_sum` instead of the paired one, then scales by `rsqrtf(ms + eps)` and `gamma`. The mean square is clamped the same way before the reciprocal square root.
+
+</details>
+
+<details open>
+<summary>Multi-warp LayerNorm for large D</summary>
+
+One warp per row stops paying off when `D` is large, so `layernorm_multiwarp_kernel` is a template on `int WARPS_PER_ROW`.
+
+Each warp strides its own slice of the row and reduces its own 32 lanes with `warp_reduce_sum2`. Lane 0 of each warp writes its partial sum and partial sum of squares into `__shared__ float smem[2 * WARPS_PER_ROW]`. After a `__syncthreads`, warp 0 loads those partials into its lanes, reduces them with the same butterfly, and writes the totals back into `smem[0]` and `smem[1]`. A second `__syncthreads` lets every warp read the final mean and variance, then each warp normalises the columns it loaded.
+
+</details>
+
+In-place LayerNorm and RMSNorm are separate kernels that read and write the same `[M, D]` buffer, with the same stride-32 walk and the same reductions.
+
+`choose_warps(D)` picks the launch width so each warp still has at least four elements to carry:
+
+| `D` | Warps per row | Kernel the launcher picks |
+| --- | --- | --- |
+| up to 128 | 1 | `layernorm_kernel<true>`, register cache |
+| 129 to 512 | 2 | `layernorm_multiwarp_kernel<2>` |
+| 513 to 2048 | 4 | `layernorm_multiwarp_kernel<4>` |
+| above 2048 | 8 | `layernorm_multiwarp_kernel<8>` |
+
+`launch_layernorm` runs that choice. `launch_rmsnorm` stays on one warp and only picks between the register-cache and the loop specialisation. `launch_layernorm_inplace` and `launch_rmsnorm_inplace` launch the in-place kernels with a 32-thread block. All four take `eps` and a stream.
+
+## Flash attention
+
+`kernels/flash_attention.cu` keeps the `S` by `S` score matrix out of device memory. The scores for one tile live in shared memory, feed the running softmax, and are then discarded.
+
+The tiles are `Br = 16` query rows, `Bc = 16` key and value rows, and `HEAD_DIM = 64`. The grid is `(batch * H, ceil(S / Br))`, so `blockIdx.x` selects a head and `blockIdx.y` selects a query tile. The block is `(HEAD_DIM, 1)`, and a thread owns one head-dimension column for the whole kernel.
+
+All four pointers are advanced by `blockIdx.x * S * HEAD_DIM`, computed in `size_t`, which selects that head's contiguous `[S, HEAD_DIM]` slice of the flattened `[batch * H, S, HEAD_DIM]` layout.
+
+Shared memory per block:
+
+| Buffer | Shape | Reloaded |
+| --- | --- | --- |
+| `s_Q` | `[Br][HEAD_DIM]` | loaded once, reused across the whole KV loop |
+| `s_K` | `[Bc][HEAD_DIM]` | once per KV tile |
+| `s_V` | `[Bc][HEAD_DIM]` | once per KV tile |
+| `s_S` | `[Br][Bc]` | filled and discarded each KV tile |
+
+The running state is in registers, three arrays of `Br` floats per thread: `m` the running row max, starting at `-FLT_MAX`, `l` the running softmax denominator, and `o` the running unnormalised output for that thread's column.
+
+```mermaid
+flowchart LR
+  q["load Q tile once"] --> loop["for each KV tile"]
+  loop --> kv["load K and V tiles"]
+  kv --> s["scores in shared memory"]
+  s --> soft["online softmax: rescale m, l, o"]
+  soft --> loop
+  loop --> out["write O = o / l once"]
+```
+
+Each KV iteration fills `s_S` cooperatively, with every thread striding over the `Br * Bc` cells by `HEAD_DIM`. A cell is masked to `-FLT_MAX` when the key is past the end of the sequence, and in the causal specialisation also when the key sits after the query. `exp(-FLT_MAX)` is zero, so a masked cell carries no weight.
+
+The softmax update per query row takes the tile max, forms `m_new = max(m, m_tile)` and the correction `alpha = exp(m - m_new)`, exponentiates the tile into `beta[t]`, then updates `l = l * alpha + l_tile` and `o = o * alpha + sum(beta[t] * V[t, col])`. The rescaling by `alpha` is what lets the result stay correct without ever holding the full row of scores.
+
+`IS_CAUSAL` is a template parameter, so the mask costs no runtime branch and the two specialisations compile to separate kernels. The causal path also skips a KV tile with `continue` when the tile starts past the last query row of the block, since every score in it would be masked anyway. A tile skipped that way costs no KV loads, no dot products, and no exponentials.
+
+The output is normalised once at the end, `O[row, col] = o / l` through `__fdividef`.
+
+`launch_flash_attention` precomputes `scale = 1 / sqrt(d)`, requires `d` to equal `HEAD_DIM`, and picks the causal or the bidirectional specialisation from its `is_causal` argument.
+
+## KV cache and decode attention
+
+`include/kv_cache.cuh` is the static cache. The whole thing is allocated once at load time, laid out as `[num_layers, batch, H, max_seq_len, head_dim]` row major, so consecutive sequence positions for one `(layer, batch, head)` are contiguous and attention over the past reads them coalesced.
+
+The constructor computes the element count in `size_t`, then does two allocations, K and V. If the V allocation fails, K is freed before the throw, because the destructor has not started running yet. The two `cudaMemset` calls are wrapped so that a failure there frees both pointers, nulls them, and rethrows the original exception. The error messages carry the size in MB.
+
+| Call | What it does |
+| --- | --- |
+| `get_k_layer(l)`, `get_v_layer(l)` | Pointer to that layer's `[batch, H, S_max, d]` slice, const and non-const |
+| `seq_pos()` | Tokens currently cached |
+| `step()` | Advances by one, throws at `max_seq_len` |
+| `reset()` | Back to position 0 for a new sequence |
+| `vram_bytes()` | K and V combined |
+| `vram_str()` | The same figure as a `GB (K+V Combined,FP32)` string for the load log |
+
+`layer_offset` range-checks the layer index. The class is non-copyable, since two owners would double free, and movable by nulling the source pointers. `step()` is called once per decode step, not once per layer.
+
+`kernels/kv_cache.cu` has the two kernels a decode step needs.
+
+`append_kv_kernel` writes one token's K and V into slot `seq_pos`. The grid is `(batch * H, 1)` and the block is `(d, 1)`, so one thread moves one head-dimension column into `bh * S_max * d + seq_pos * d + d_col`.
+
+`decode_attention_kernel` is the `M = 1` case, one new query against the cached prefix. One warp handles a `(batch, head)` pair, and with `DECODE_HEAD_DIM = 64` each lane owns two elements of the head dimension. The query is loaded into registers once. Then the loop streams the cache positions: a warp-cooperative partial dot reduced by `warp_reduce_sum` gives `s_t` in every lane, and the same online softmax as flash attention updates the scalars `m` and `l` and the register output. There is no shared memory, because a single query vector fits in the register file. The output is divided by `l` and written once.
+
+```mermaid
+flowchart LR
+  newkv["new K and V for this token"] --> append["append_kv_kernel into slot seq_pos"]
+  append --> decode["decode_attention_kernel over prefix 0..seq_len"]
+  decode --> o["O for this token"]
+```
+
+`launch_append_kv` reads the geometry straight off the cache object and takes the layer index. `launch_decode_attention` uses `seq_pos() + 1` as the prefix length, so it covers the token that was just appended, requires `d` to equal `DECODE_HEAD_DIM`, and launches a 32-thread block per `(batch, head)` pair.
+
+## Embedding and argmax
+
+`kernels/embedding_argmax.cu` holds the two ends of a forward pass.
+
+`embedding_lookup_kernel` builds the hidden state for a token. The grid is `(batch, 1)` and the block is `(D, 1)`, so a thread owns one hidden-dimension column and sums the three embeddings for it:
+
+```text
+hidden[b, d] = word_embed[token_id, d] + pos_embed[seq_pos, d] + token_type_embed[0, d]
+```
+
+`argmax_kernel` is greedy token selection over `logits[batch, vocab]`, and it reduces in three levels with a 256-thread block, so eight warps:
+
+1. Each thread walks the vocabulary with stride 256 and keeps its own best value and index.
+2. `warp_reduce_max_idx` folds 32 lanes down to one. It is the same `__shfl_xor_sync` butterfly as the sum reduction, except the value and its index travel together, and a lane takes the other lane's index whenever it takes the other lane's value.
+3. Lane 0 of each warp writes its winner into shared memory, and after a `__syncthreads` warp 0 reduces those eight entries with the same primitive. Lane 0 writes the winning token index into `out_idx[b]`.
+
+Lanes past the warp count enter the last reduction with `-FLT_MAX`, so they cannot win it.
+
+`launch_embedding_lookup` and `launch_argmax` both put one block on one batch item and take a stream.
+
 ## Author narration
 
 <details open>
@@ -312,6 +476,46 @@ Activation is an enum, NONE GELU SILU, and the gemm kernels take it as the templ
 kernels/activations.cu is the standalone path. each thread loads a float4, four floats, one 128 bit load and one 128 bit store
 gelu, silu, residual add, and residual add then gelu. the fused one does the add and the gelu in registers and does not write the sum back out
 the launchers use 256 threads and refuse an N that is not divisible by 4
+
+then the normalisation. first i needed a reduction so i wrote warp_reduce_sum in include/norm.cuh
+it is a butterfly on __shfl_xor_sync with the mask 0xffffffff so all 32 lanes join. offsets 16 8 4 2 1, five shuffles, and after that every lane holds the same total. no shared memory and no __syncthreads
+then warp_reduce_sum2 which pushes a sum and a sum of squares through that same five step butterfly, because a mean and a variance need both
+
+kernels/norm.cu puts 1 warp on 1 token row. grid is (M,1) and the block is 32 threads. a lane walks its row with stride 32 so the loads and the stores are coalesced
+layernorm_kernel is a template on USE_REG_CACHE
+pass 1 reads the row once and accumulates sum and sum of squares together, konig, Var(x)=E[x squared]-E[x] squared. warp_reduce_sum2 gives both totals to every lane so i do not need to broadcast the mean
+then there is a real bug i had to handle. if the mean is large and the variance is tiny then in fp32 both terms round to nearly the same number and the subtraction can come out slightly negative, and rsqrtf of a negative is NAN. so fmaxf(0.0f, variance) clamps it and the worst case becomes rsqrtf(eps), large but finite
+the register cache is the other thing i added. pass 1 was loading x_row[col] and pass 2 was loading the exact same thing again, so for D <= 128 i keep those 4 floats per thread in a local array and pass 2 reads registers instead. above 128 i fall back to the stride 32 loop and the second read comes back from cache
+the epilogue is t=(x-mean)*inv_std then one fma against gamma and beta
+
+rmsnorm_kernel is the simpler one. no mean subtraction and no beta, so it only needs sum of squares, which is one warp_reduce_sum, 5 shuffles instead of 10. then rsqrtf(ms+eps) and scale by gamma. it is what llama and mistral use and it is around 30 percent fewer operations than layernorm
+1 warp per row stops making sense once D is big so layernorm_multiwarp_kernel is a template on WARPS_PER_ROW. each warp strides its own slice and reduces its own 32 lanes, then lane 0 of each warp drops its partial sum and partial sum of squares into shared memory. __syncthreads, then warp 0 pulls those partials into its lanes, reduces them with the same butterfly, and writes the totals back into smem[0] and smem[1]. another __syncthreads and then every warp reads the final mean and variance and normalises the columns it loaded
+the inplace layernorm and rmsnorm are their own kernels reading and writing the same buffer
+choose_warps picks the width so each warp still has at least 4 elements, 1 warp up to D=128, then 2, then 4, then 8 above 2048. launch_layernorm runs that choice, launch_rmsnorm stays on one warp and only picks the register cache specialisation
+
+then flash attention in kernels/flash_attention.cu. the whole point is that the S by S score matrix never goes to hbm, it sits in shared memory for one tile, feeds the running softmax, and gets thrown away
+Br is 16 query rows, Bc is 16 kv rows, HEAD_DIM is 64. grid is (batch*H, ceil(S/Br)) so blockIdx.x is the head and blockIdx.y is the query tile, and the block is (HEAD_DIM,1) so one thread owns one head dim column for the whole kernel
+i advance Q K V and O by blockIdx.x*S*HEAD_DIM in size_t so it does not overflow on a big model, and that lands on this head's contiguous [S,HEAD_DIM] slice
+shared memory is s_Q, s_K, s_V and s_S. s_Q is loaded once and reused for the entire kv loop, s_K and s_V are reloaded per tile, s_S is filled and discarded per tile. out of range rows are padded with 0.0f
+the running state is in registers, three arrays of Br floats, m the running max starting at -FLT_MAX, l the running denominator, and o the running unnormalised output for my column
+each kv iteration fills s_S cooperatively, every thread striding over Br*Bc by HEAD_DIM. a cell is masked to -FLT_MAX if the key is past the sequence, and in the causal version also if the key is after the query. exp(-FLT_MAX) is 0 so a masked cell carries no weight
+the softmax update takes the tile max, makes m_new=max(m,m_tile), alpha=exp(m-m_new), beta[t]=exp(s-m_new), then l=l*alpha+l_tile and o=o*alpha+sum(beta[t]*V[t,col]). the alpha rescale is what keeps the answer right without ever holding the whole row of scores
+IS_CAUSAL is a template param so there is no runtime branch and i get two separate kernels. the causal one also skips an entire kv tile with continue when the tile starts after the last query row of the block, since every score in it would be masked, and that saves the kv loads, the fmas and the exponentials. first query tile skips nearly everything and the last skips nothing, so causal averages about half the work
+at the end O=o/l once, through __fdividef
+launch_flash_attention precomputes 1/sqrt(d), refuses a d that is not HEAD_DIM, and picks causal or not
+
+then the kv cache in include/kv_cache.cuh. it is static, the whole thing allocated once at model load, [num_layers,batch,H,max_seq_len,head_dim] row major so consecutive positions for one layer batch head are contiguous and attention over the past reads them coalesced
+the element count is size_t. two allocations, k and v. if the v one fails i free k before throwing, because the destructor has not started yet. the memsets are wrapped so a failure there frees both, nulls them, and rethrows the original exception. the messages carry the size in MB
+get_k_layer and get_v_layer hand out that layer's slice and layer_offset range checks the index. non copyable because two owners would double free, movable by nulling the source. seq_pos, step which throws at max_seq_len, reset, and vram_str which prints the k+v total in GB for the load log. step is once per decode step, not once per layer
+
+kernels/kv_cache.cu is the two kernels a decode step needs
+append_kv_kernel writes one token's k and v into slot seq_pos. grid (batch*H,1) and block (d,1) so one thread moves one column into bh*S_max*d + seq_pos*d + d_col
+decode_attention_kernel is the M=1 case, one new query against the cached prefix. one warp per batch head pair, and with head dim 64 each lane owns 2 elements. the query goes into registers once, then the loop streams the cached positions, a warp cooperative partial dot reduced by warp_reduce_sum gives s_t in every lane, and the same online softmax updates the scalars m and l and the register output. no shared memory at all, a single query vector fits in the register file. then divide by l and write once
+launch_append_kv reads the geometry off the cache object. launch_decode_attention uses seq_pos+1 so it covers the token just appended, and refuses a d that is not DECODE_HEAD_DIM
+
+last is kernels/embedding_argmax.cu, the two ends of a forward pass
+embedding_lookup_kernel is grid (batch,1) and block (D,1), one thread per hidden column, and it sums the word embedding, the position embedding and the token type embedding into hidden[b,d]
+argmax_kernel is greedy token selection over logits[batch,vocab] in three levels with a 256 thread block, so 8 warps. level 1 each thread walks the vocab with stride 256 and keeps its own best value and index. level 2 warp_reduce_max_idx folds 32 lanes to 1, same xor butterfly as the sum but the value and the index travel together and a lane takes the other index whenever it takes the other value. level 3 lane 0 of each warp writes its winner to shared memory, syncthreads, and warp 0 reduces those 8 with the same thing and writes the index into out_idx[b]. lanes past the warp count come in with -FLT_MAX so they cannot win
 </pre>
 </div>
 
