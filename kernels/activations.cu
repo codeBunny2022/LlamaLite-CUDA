@@ -189,7 +189,7 @@ void launch_silu(
 
 void launch_residual_add(
     const float *d_x,
-    float *d_residual,
+    const float *d_residual,
     float *d_out,
     int N,
     cudaStream_t stream)

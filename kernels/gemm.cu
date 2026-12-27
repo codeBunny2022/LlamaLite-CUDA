@@ -346,15 +346,27 @@ void launch_gemm_tiled(
     const float *d_W, //[n,k] weight on gpu
     float *d_C,       //[m,n] output on gpu
     int M, int K, int N,
-    const float *d_bias = nullptr,
-    cudaStream_t stream = 0)
+    const float *d_bias,
+    Activation act,
+    cudaStream_t stream)
 {
     dim3 block(TILE_SIZE, TILE_SIZE);
     dim3 grid(
         (N + TILE_SIZE - 1) / TILE_SIZE,
         (M + TILE_SIZE - 1) / TILE_SIZE);
 
-    gemm_tiled_kernel<<<grid, block, 0, stream>>>(d_A, d_W, d_C, d_bias, M, K, N);
+    switch (act)
+    {
+    case Activation::NONE:
+        gemm_tiled_kernel<Activation::NONE><<<grid, block, 0, stream>>>(d_A, d_W, d_C, d_bias, M, K, N);
+        break;
+    case Activation::GELU:
+        gemm_tiled_kernel<Activation::GELU><<<grid, block, 0, stream>>>(d_A, d_W, d_C, d_bias, M, K, N);
+        break;
+    case Activation::SILU:
+        gemm_tiled_kernel<Activation::SILU><<<grid, block, 0, stream>>>(d_A, d_W, d_C, d_bias, M, K, N);
+        break;
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
