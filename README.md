@@ -1,10 +1,11 @@
 # LlamaLite-CUDA
 
-A CUDA inference path built from the file up. A `.safetensors` checkpoint is memory-mapped, parsed by a hand-written scanner, and each tensor is copied into its own device allocation. On top of that sit the matrix multiplies, the activations, the normalisation kernels, flash attention, a static KV cache with its decode-step attention, and the embedding lookup and argmax at the two ends of a forward pass.
+A CUDA inference path built from the file up. A `.safetensors` checkpoint is memory-mapped, parsed by a hand-written scanner, and each tensor is copied into its own device allocation. On top of that sit the matrix multiplies, the activations, the normalisation kernels, flash attention, a static KV cache with its decode-step attention, and the embedding lookup and argmax at the two ends of a forward pass. `BertTinyEngine` wires those kernels into one autoregressive decode step: a token id goes in, the next token id comes out.
 
 The pieces below are the ones in the tree today.
 
 <p align="center">
+  <a href="#transformer-overview">Transformer overview</a> ·
   <a href="#load-path">Load path</a> ·
   <a href="#safetensors-scanner">Scanner</a> ·
   <a href="#mapped-file">Mapped file</a> ·
@@ -16,6 +17,7 @@ The pieces below are the ones in the tree today.
   <a href="#flash-attention">Flash attention</a> ·
   <a href="#kv-cache-and-decode-attention">KV cache</a> ·
   <a href="#embedding-and-argmax">Embedding and argmax</a> ·
+  <a href="#decode-engine">Decode engine</a> ·
   <a href="#author-narration">Author narration</a>
 </p>
 
@@ -37,6 +39,119 @@ The pieces below are the ones in the tree today.
 | `include/kv_cache.cuh` | Static `[L, B, H, S_max, d]` KV cache owned on the GPU |
 | `kernels/kv_cache.cu` | KV append and single-token decode attention |
 | `kernels/embedding_argmax.cu` | Embedding sum and the greedy argmax over the vocabulary |
+| `include/transformer.cuh` | Model constants, per-layer weight pointers, decode workspace, `BertTinyEngine` |
+| `kernels/transformer.cu` | The decode step: embed, layers, LM head, argmax |
+
+## Transformer overview
+
+Read from the top, the whole project is one call:
+
+```cpp
+int next_token = engine.forward_decode_step(token_id);
+```
+
+Everything else in this README is something that call launches. `BertTinyEngine` owns the weights, the KV cache, and a preallocated workspace, and `forward_decode_step` walks one token through the embedding, every layer, the LM head, and the argmax.
+
+```mermaid
+flowchart TB
+  tok["token_id"] --> emb["embedding_lookup_kernel: word + position + token type"]
+  emb --> ln0["layernorm_inplace_kernel"]
+  ln0 --> qkv
+  subgraph layer["forward_layer, once per layer"]
+    direction TB
+    qkv["3 x gemm_tiled_kernel: Q, K, V projections"]
+    app["append_kv_kernel: K and V into cache slot seq_pos"]
+    dec["decode_attention_kernel: Q over the cached prefix"]
+    proj["gemm_tiled_kernel: attention output projection"]
+    res1["residual_add_vectorised_kernel"]
+    ln1["layernorm_inplace_kernel"]
+    mlp1["gemm_tiled_kernel with fused GELU: D to 4D"]
+    mlp2["gemm_tiled_kernel: 4D to D"]
+    res2["residual_add_vectorised_kernel"]
+    ln2["layernorm_inplace_kernel"]
+    qkv --> app --> dec --> proj --> res1 --> ln1 --> mlp1 --> mlp2 --> res2 --> ln2
+  end
+  ln2 --> head1["gemm_tiled_kernel: LM dense"]
+  head1 --> head2["layernorm_inplace_kernel"]
+  head2 --> head3["gemm_tiled_kernel: tied vocabulary projection"]
+  head3 --> arg["argmax_kernel"]
+  arg --> next["next token id"]
+```
+
+### How the kernels stay in step
+
+Three things keep a chain of independent kernels producing one consistent answer.
+
+**One stream.** Every launcher in the step is handed the engine's `stream_`. Work queued on a CUDA stream runs in the order it was issued, so a kernel always sees the output of the one before it without the host waiting in between. The host blocks exactly once, at the end.
+
+```mermaid
+sequenceDiagram
+  participant H as host
+  participant S as stream
+  participant G as GPU
+  H->>S: embed, 2 launches
+  H->>S: each layer, 12 launches and 1 device copy
+  H->>S: LM head, 3 launches
+  H->>S: argmax, then copy 1 int to the host
+  S->>G: executes in issue order
+  H->>S: cudaStreamSynchronize
+  G-->>H: next token id
+  H->>H: kv_cache_.step() and ++seq_pos_
+```
+
+**A fixed workspace.** `DecodeWorkspace` allocates every scratch buffer once, in its constructor. A decode step contains no `cudaMalloc` and no `cudaFree`. Each buffer has one writer at a time, and the order of the launches is what makes that safe.
+
+**One cache position per step.** Every layer appends its K and V into the same slot `seq_pos`, each into its own layer slice. `kv_cache_.step()` runs once after the last layer, so all layers agree on where the token sits.
+
+### One layer, buffer by buffer
+
+`d_hidden` is the live hidden state. This is the order `forward_layer` issues, with what each launch reads and writes:
+
+| # | Kernel | Reads | Writes |
+| --- | --- | --- | --- |
+| 1 | `gemm_tiled_kernel<NONE>` | `d_hidden`, Q weight and bias | `d_q` |
+| 2 | `gemm_tiled_kernel<NONE>` | `d_hidden`, K weight and bias | `d_k` |
+| 3 | `gemm_tiled_kernel<NONE>` | `d_hidden`, V weight and bias | `d_v` |
+| 4 | `append_kv_kernel` | `d_k`, `d_v` | K and V cache, slot `seq_pos` |
+| 5 | `decode_attention_kernel` | `d_q`, cache prefix `[0, seq_pos]` | `d_attn_out` |
+| 6 | `gemm_tiled_kernel<NONE>` | `d_attn_out`, output weight and bias | `d_proj_out` |
+| 7 | `residual_add_vectorised_kernel` | `d_proj_out`, `d_hidden` | `d_hidden` |
+| 8 | `layernorm_inplace_kernel` | `d_hidden` | `d_hidden` |
+| 9 | device-to-device copy | `d_hidden` | `d_attn_out` |
+| 10 | `gemm_tiled_kernel<GELU>` | `d_hidden`, MLP intermediate weight and bias | `d_mlp_mid` |
+| 11 | `gemm_tiled_kernel<NONE>` | `d_mlp_mid`, MLP output weight and bias | `d_proj_out` |
+| 12 | `residual_add_vectorised_kernel` | `d_proj_out`, `d_attn_out` | `d_hidden` |
+| 13 | `layernorm_inplace_kernel` | `d_hidden` | `d_hidden` |
+
+A few things in that order are deliberate:
+
+- `d_hidden` is not written until step 7, so the Q, K, and V projections all read the same input.
+- The append comes before the attention, so the new token attends to itself. The attention launcher reads the prefix length as `seq_pos() + 1`.
+- `d_k` is `[batch, 128]`, which is the same bytes as `[batch, 2, 64]`. Each head is a contiguous 64-wide slice, so the projection output goes straight into `append_kv_kernel` with no reshape.
+- Step 7 writes into the buffer it reads. Each thread loads its four floats before it stores them.
+- By step 9 `d_attn_out` is free, so it holds the pre-MLP hidden state for the second residual.
+- The GELU in step 10 runs in the GEMM epilogue, in registers, so the 4D-wide intermediate is written once and never re-read by a separate activation pass.
+
+### One token, every launch
+
+With the constants in `transformer.cuh` (`D = 128`, 2 heads of 64, MLP 512, 2 layers, vocabulary 30522) and the default batch of 1:
+
+| Stage | Kernel | Shape | Block | Grid |
+| --- | --- | --- | --- | --- |
+| Embed | `embedding_lookup_kernel` | 3 rows of 128 summed | 128 x 1 | 1 |
+| Embed | `layernorm_inplace_kernel` | `[1, 128]` | 32 x 1 | 1 |
+| Q, K, V, attention output | `gemm_tiled_kernel<NONE>` | `[1,128] x [128,128]` | 16 x 16 | 8 x 1 |
+| Cache | `append_kv_kernel` | 2 heads of 64 | 64 x 1 | 2 |
+| Attention | `decode_attention_kernel` | 1 query over the prefix | 32 x 1 | 2 |
+| Residual | `residual_add_vectorised_kernel` | 128 floats as 32 `float4` | 256 | 1 |
+| Norm | `layernorm_inplace_kernel` | `[1, 128]` | 32 x 1 | 1 |
+| MLP in | `gemm_tiled_kernel<GELU>` | `[1,128] x [512,128]` | 16 x 16 | 32 x 1 |
+| MLP out | `gemm_tiled_kernel<NONE>` | `[1,512] x [128,512]` | 16 x 16 | 8 x 1 |
+| LM dense | `gemm_tiled_kernel<NONE>` | `[1,128] x [128,128]` | 16 x 16 | 8 x 1 |
+| Vocabulary | `gemm_tiled_kernel<NONE>` | `[1,128] x [30522,128]` | 16 x 16 | 1908 x 1 |
+| Select | `argmax_kernel` | 30522 logits | 256 | 1 |
+
+One decode step issues 30 kernel launches, 2 device-to-device copies, 1 copy of a single `int` to the host, and 1 stream synchronise.
 
 ## Load path
 
@@ -196,7 +311,7 @@ Each thread loads one element, writes 0 when the index is outside the matrix, th
 
 After the `K` loop, a present bias is added with `__fmaf_rn`. `Activation::GELU` or `Activation::SILU` runs on that register. The result is written once to `C[row, col]`.
 
-`launch_gemm_tiled` uses the same 16 by 16 launch geometry, accepts an optional bias pointer and a stream, and launches the default `Activation::NONE` instantiation.
+`launch_gemm_tiled` uses the same 16 by 16 launch geometry and takes a bias pointer, an `Activation`, and a stream. It switches on that argument to launch the `NONE`, `GELU`, or `SILU` instantiation, which is how the decode engine gets GELU fused into its MLP projection.
 
 </details>
 
@@ -219,7 +334,7 @@ The epilogue has two paths:
 | Launcher | Inputs | Block | Notes |
 | --- | --- | --- | --- |
 | `launch_gemm_pytorch` | `float` A, `float` W, `float` C | 16 x 16 | PyTorch weight layout |
-| `launch_gemm_tiled` | `float` A, `float` W, `float` C, optional bias | 16 x 16 | Default activation is `NONE` |
+| `launch_gemm_tiled` | `float` A, `float` W, `float` C, bias, activation | 16 x 16 | Picks the `NONE`, `GELU`, or `SILU` instantiation |
 | `launch_gemm_wmma` | `__half` A, `__half` W, `float` C, activation, optional bias | 32 x 1 | `M`, `N`, `K` multiples of 16 |
 
 The naive kernel is in the file. The launchers cover the PyTorch-layout kernel, the tiled kernel, and the WMMA kernel.
@@ -409,6 +524,75 @@ Lanes past the warp count enter the last reduction with `-FLT_MAX`, so they cann
 
 `launch_embedding_lookup` and `launch_argmax` both put one block on one batch item and take a stream.
 
+## Decode engine
+
+`include/transformer.cuh` and `kernels/transformer.cu` are where the kernels become a model. The [transformer overview](#transformer-overview) shows the step from above. This section is the parts it is built from.
+
+The model shape is a set of `constexpr` values at the top of the header:
+
+| Constant | Value |
+| --- | --- |
+| `BERT_VOCAB` | 30522 |
+| `BERT_D` | 128 |
+| `BERT_H` | 2 |
+| `BERT_D_HEAD` | 64 |
+| `BERT_MLP_DIM` | 512 |
+| `BERT_NUM_LAYERS` | 2 |
+| `BERT_MAX_SEQ` | 512 |
+| `BERT_LN_EPS` | 1e-12 |
+
+<details open>
+<summary>Weights</summary>
+
+`LayerWeights` is sixteen raw `const float *` for one layer: weight and bias for Q, K, V, the attention output projection, the attention LayerNorm, the MLP intermediate, the MLP output, and the MLP LayerNorm. `forward_layer` takes one reference to it and passes pointers straight to the launchers.
+
+`transformer.cuh` declares its own `ModelWeights`, a struct of named `DeviceTensor` members: the word, position, and token-type embeddings, the embedding LayerNorm, a `LayerTensors` per layer that owns the layer's device memory, a `LayerWeights` per layer, and the LM head tensors.
+
+`tied_decoder_weight()` returns the `word_embed` pointer. The vocabulary projection shares the embedding matrix, so the `[30522, 128]` table exists once in VRAM and is read by both the first kernel and the last GEMM of a step.
+
+</details>
+
+<details open>
+<summary>Decode workspace</summary>
+
+`DecodeWorkspace` is every scratch buffer a step touches, allocated once:
+
+| Buffer | Shape | Holds |
+| --- | --- | --- |
+| `d_hidden` | `[batch, D]` | Live hidden state, updated in place |
+| `d_q`, `d_k`, `d_v` | `[batch, D]` | Projection outputs |
+| `d_attn_out` | `[batch, D]` | Attention output, then the saved pre-MLP state |
+| `d_proj_out` | `[batch, D]` | Sublayer output before its residual add |
+| `d_mlp_mid` | `[batch, 4D]` | MLP intermediate, after GELU |
+| `d_logits` | `[batch, vocab]` | Vocabulary logits |
+| `d_argmax` | `[batch]` of `int` | Selected token index |
+
+The constructor allocates inside a `try`. If any `cudaMalloc` throws, `free_all` releases what was already allocated and the exception is rethrown. Every pointer starts as `nullptr`, so that cleanup is safe at any point. The destructor calls the same `free_all`, and copy is deleted.
+
+</details>
+
+<details open>
+<summary>BertTinyEngine</summary>
+
+The engine takes its weights by value and moves them in, then builds a `KVCache` of `[BERT_NUM_LAYERS, batch, BERT_H, BERT_MAX_SEQ, BERT_D_HEAD]` and a `DecodeWorkspace`. At batch 1 that cache is 131072 floats per side, 1 MiB for K and V together. It keeps the batch size, the stream, and its own `seq_pos_`.
+
+| Member | What it does |
+| --- | --- |
+| `forward_decode_step(token_id)` | Runs one step and returns the next token id |
+| `reset()` | Resets the KV cache and `seq_pos_` for a new sequence |
+| `kv_cache()`, `workspace()`, `seq_pos()` | Read-only access to the engine's state |
+
+The step is four private functions:
+
+- `embed_token` launches the embedding lookup into `d_hidden`, then LayerNorm in place.
+- `forward_layer(l)` runs the thirteen operations in the overview table against `weights_.layers[l]` and layer `l` of the cache.
+- `lm_head` projects `d_hidden` through the dense layer into `d_proj_out`, normalises it in place, then projects against the tied embedding matrix with the prediction bias into `d_logits`.
+- `argmax_logits` launches the argmax, queues a copy of the first batch item's index to the host on the same stream, and then calls `cudaStreamSynchronize`.
+
+`forward_decode_step` rejects a `seq_pos_` that has reached `BERT_MAX_SEQ`, runs those four in order, then advances the cache with `kv_cache_.step()` and increments `seq_pos_`.
+
+</details>
+
 ## Author narration
 
 <details open>
@@ -458,7 +642,7 @@ then i wrote the matmul kernels in kernels/gemm.cu
 the naive one is C[M,N] = A[M,K] times B[K,N]. one thread owns one element of C. A walks consecutive in k. B walks with stride N
 the pytorch one is C[M,N] = A[M,K] times W[N,K]. that is nn.Linear, Y = X @ W.T, because the weight is stored already transposed. both A and W walk consecutive in k
 the tiled one is a template on Activation. it uses a 16 by 16 shared tile of A and a 16 by 17 shared tile of W, the extra column so the banks do not all line up. each thread loads one element, writes 0 if the index is past the matrix, then __syncthreads, then an unrolled partial dot, then syncs again before the next tile. if a bias pointer is passed it adds bias[col] with __fmaf_rn. GELU or SILU runs on that register when the template asks for it. then the result is written once to C
-launch_gemm_pytorch and launch_gemm_tiled both use a 16 by 16 block. the tiled launcher takes an optional bias and a stream, and it launches the default NONE instantiation
+launch_gemm_pytorch and launch_gemm_tiled both use a 16 by 16 block. the tiled launcher takes a bias, an Activation and a stream, and it switches to the NONE GELU or SILU instantiation
 
 then the wmma kernel. A and W are __half, C is float. one block is one warp, 32 threads, and that warp owns a 16 by 16 output tile. K is walked in steps of 16. the accumulator fragment is float. with no bias the activation is applied on acc_frag.x[i] and store_matrix_sync writes the tile once. with a bias the tile is stored first, then each thread reads its columns back, adds bias[col], applies the activation, and writes again, because the fragment index does not tell me which column a value belongs to
 launch_gemm_wmma refuses M N or K that are not multiples of 16, and it picks NONE, GELU or SILU from the Activation argument
@@ -516,6 +700,30 @@ launch_append_kv reads the geometry off the cache object. launch_decode_attentio
 last is kernels/embedding_argmax.cu, the two ends of a forward pass
 embedding_lookup_kernel is grid (batch,1) and block (D,1), one thread per hidden column, and it sums the word embedding, the position embedding and the token type embedding into hidden[b,d]
 argmax_kernel is greedy token selection over logits[batch,vocab] in three levels with a 256 thread block, so 8 warps. level 1 each thread walks the vocab with stride 256 and keeps its own best value and index. level 2 warp_reduce_max_idx folds 32 lanes to 1, same xor butterfly as the sum but the value and the index travel together and a lane takes the other index whenever it takes the other value. level 3 lane 0 of each warp writes its winner to shared memory, syncthreads, and warp 0 reduces those 8 with the same thing and writes the index into out_idx[b]. lanes past the warp count come in with -FLT_MAX so they cannot win
+
+then i wired all of it together. include/transformer.cuh and kernels/transformer.cu, BertTinyEngine
+the entry point is int next = engine.forward_decode_step(token_id). one token in, one token out
+the hyper params are constexpr at the top. vocab 30522, D 128, 2 heads of 64, mlp 512, 2 layers, max seq 512, ln eps 1e-12
+LayerWeights is just the raw const float pointers for one layer, q k v, the attention output projection, the two layernorms and the two mlp matrices, weight and bias each. forward_layer takes one reference to it and hands the pointers straight to the launchers
+the weights struct holds the DeviceTensors, and tied_decoder_weight hands back the word_embed pointer. the vocab projection shares that matrix so the [30522,128] table is on the gpu once, the first kernel of the step reads it and so does the last gemm
+DecodeWorkspace is every scratch buffer the step needs, allocated once in the constructor. d_hidden d_q d_k d_v d_attn_out d_proj_out are [batch,D], d_mlp_mid is [batch,4D], d_logits is [batch,vocab], d_argmax is [batch] ints. every pointer starts null and the allocs sit in a try, so if one cudaMalloc throws the catch frees what was already there and rethrows
+so there is no cudaMalloc and no cudaFree inside a decode step
+the engine owns the weights, the KVCache and the workspace, and keeps the batch, the stream and seq_pos
+
+embed_token launches the embedding lookup into d_hidden and then layernorm in place on it
+forward_layer is the layer. q k and v are three tiled gemms that all read d_hidden and write d_q d_k d_v. d_hidden is not touched by them so all three see the same input
+d_k is [batch,128] and that is the same bytes as [batch,2,64], each head is a contiguous 64 wide slice, so it goes straight into append_kv with no reshape
+the append goes before the decode attention so the token attends to itself, and the attention launcher reads the prefix as seq_pos+1
+then the output projection from d_attn_out into d_proj_out, the residual add of d_proj_out and d_hidden back into d_hidden, each thread reads its four floats before it writes them, then layernorm in place
+for the mlp i copy d_hidden into d_attn_out first, device to device on the same stream. d_attn_out is free by then and i need the pre mlp state for the residual. then the 128 to 512 gemm with gelu fused in the epilogue, the 512 to 128 gemm, the residual add against the saved copy, and layernorm in place
+for that i changed launch_gemm_tiled, it takes the Activation now and switches to the NONE GELU or SILU instantiation the way the wmma launcher does
+
+lm_head is the dense into d_proj_out, layernorm in place, then the tied vocab projection into d_logits with the prediction bias
+argmax_logits launches the argmax, queues the copy of one int back to the host on the same stream, and only then calls cudaStreamSynchronize. that is the one sync in the whole step
+every launch goes on the one stream so they run in the order i issue them. that is what keeps the buffers consistent, nothing waits in between
+every layer appends into the same slot seq_pos in its own layer slice, and kv_cache_.step() runs once after the last layer, so all the layers agree on where the token is
+forward_decode_step refuses a seq_pos at the max, then embed, the layers, the head, the argmax, then kv_cache_.step() and ++seq_pos_
+that is 30 kernel launches, 2 device copies, 1 int copied to the host and 1 sync per token
 </pre>
 </div>
 
