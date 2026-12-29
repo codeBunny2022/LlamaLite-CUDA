@@ -136,17 +136,21 @@ public:
     void allocate_slot_for_next_token(int b, cudaStream_t stream = 0)
     {
         int seq_pos = h_seq_lens_[b]; // position i am about to write
-        if (seq_pos % BLOCK_SIZE == 0)
-        {
-            if (free_blocks_.empty())
-                throw std::runtime_error("PagedKVCache OOM: no free blocks, do increase num_blocks or free finished sequences");
-        }
-        int phys = free_blocks_.back();
-        free_blocks_.pop_back();
+        // a new physical block is only needed at a block boundary
+        // any other token lands in the block already mapped for its logical block
+        if (seq_pos % BLOCK_SIZE != 0)
+            return;
+
         int logical_block = seq_pos / BLOCK_SIZE;
 
         if (logical_block >= max_blocks_)
             throw std::runtime_error("PagedKVCache: sequence" + std::to_string(b) + " exceeded max_blocks_per_seq=" + std::to_string(max_blocks_));
+
+        if (free_blocks_.empty())
+            throw std::runtime_error("PagedKVCache OOM: no free blocks, do increase num_blocks or free finished sequences");
+
+        int phys = free_blocks_.back();
+        free_blocks_.pop_back();
 
         h_block_tables_[b * max_blocks_ + logical_block] = phys;
 

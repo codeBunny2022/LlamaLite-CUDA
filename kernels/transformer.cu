@@ -1,6 +1,6 @@
 // here i will wire together all kernels to complete autoregressive decode
 // embed_token() -> embedding lookup +layernorm
-// forward_layer() ->qkv_proj +kv append+decode attn +output proj +residual +LN
+// forward_layer() ->qkv_proj +paged kv append+paged decode attn +output proj +residual +LN
 // lm_head() -> dense + LN + tied vocab projection
 // argmax logits() -> greedy token selection
 
@@ -47,11 +47,22 @@ void BertTinyEngine::forward_layer(int l)
     launch_gemm_tiled(h, lw.k_weight, workspace_.d_k, B, D, D, lw.k_bias, Activation::NONE, stream_);
     launch_gemm_tiled(h, lw.v_weight, workspace_.d_v, B, D, D, lw.v_bias, Activation::NONE, stream_);
 
-    // append K,V to cache at slot seq_pos_
-    launch_append_kv(workspace_.d_k, workspace_.d_v, kv_cache_, l, stream_);
+    // append K,V into this layer's paged pool
+    // the kernel reads seq_lens and the block table on the gpu to find the physical block and the offset inside it
+    // d_k and d_v are [batch,D] which is the same bytes as [batch,H,d_head]
+    launch_paged_append_kv(
+        kv_cache_.k_pool(l), kv_cache_.v_pool(l),
+        workspace_.d_k, workspace_.d_v,
+        kv_cache_.block_tables(), kv_cache_.seq_lens_gpu(),
+        B, BERT_H, BERT_D_HEAD, kv_cache_.max_blocks(), stream_);
 
-    // decode attention here q attends over k_cache[0...seq_pos_],v_cache[0..seq_pos_]
-    launch_decode_attention(workspace_.d_q, kv_cache_, l, workspace_.d_attn_out, stream_);
+    // paged decode attention here q attends over the prefix [0...seq_len] through the block table
+    // seq_len on the gpu is not stepped yet so the kernel adds 1 to cover the token just appended
+    launch_paged_decode_attention(
+        workspace_.d_attn_out, workspace_.d_q,
+        kv_cache_.k_pool(l), kv_cache_.v_pool(l),
+        kv_cache_.block_tables(), kv_cache_.seq_lens_gpu(),
+        B, BERT_H, BERT_D_HEAD, kv_cache_.max_blocks(), kv_cache_.num_blocks(), stream_);
 
     // output projection reads dattnout and writes dprojout
     // h is still unmodified at this point
@@ -110,6 +121,14 @@ int BertTinyEngine::forward_decode_step(int token_id)
         throw std::runtime_error("forward_decode_step: seq_pos=" + std::to_string(seq_pos_) + " reached bert max sequence=" + std::to_string(BERT_MAX_SEQ));
     }
 
+    // paged cache ordering contract, step 1
+    // map a physical block for this token before any layer appends into it
+    // it only takes a block off the free list at a block boundary
+    for (int b = 0; b < batch_; ++b)
+    {
+        kv_cache_.allocate_slot_for_next_token(b, stream_);
+    }
+
     embed_token(token_id);
     for (int l = 0; l < BERT_NUM_LAYERS; ++l)
     {
@@ -118,7 +137,12 @@ int BertTinyEngine::forward_decode_step(int token_id)
     lm_head();
     int next_token = argmax_logits();
 
-    kv_cache_.step();
+    // last step of the contract, once per decode step and not once per layer
+    // every layer wrote at the same seq_len so it only moves after all of them
+    for (int b = 0; b < batch_; ++b)
+    {
+        kv_cache_.step_seq(b, stream_);
+    }
     ++seq_pos_;
 
     return next_token;

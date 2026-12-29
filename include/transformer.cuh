@@ -5,13 +5,13 @@
 // token_id -> embedding lookup[1,D] +pos_embed[1,D]+ tokentypeembed[1,D]+LayerNorm[1,D]
 // for l in 0 to L-1
 // q,k,v projections [1,D]
-// append kv + decode attention [1,D]
+// paged append kv + paged decode attention [1,D]
 // MLP intermediate (fused gelu) [1,4D]
 // MLP output +residual+LayerNorm[1,D]
 // lm head dense + layernorm [1,D]
 // vocab projection (tied weights) [1, vocab size]
 // argmax -> next token id
-// kv_cache_.step()
+// kv_cache_.step_seq(b) for every batch item
 // also i have refrained from using the cudamalloc/cudafree inside decoding step
 
 #pragma once
@@ -19,8 +19,8 @@
 #include <vector>
 #include <stdexcept>
 #include "device_tensor.cuh"
-#include "kv_cache.cuh"
-#include "activations.cuh" // only activate enums will be used
+#include "paged_kv_cache.cuh" // PagedKVCache, BLOCK_SIZE and the two paged launchers
+#include "activations.cuh"    // only activate enums will be used
 
 // keeping these hyper params based on bert mini model
 static constexpr int BERT_VOCAB = 30522;
@@ -31,6 +31,10 @@ static constexpr int BERT_MLP_DIM = 512;
 static constexpr int BERT_NUM_LAYERS = 2;
 static constexpr int BERT_MAX_SEQ = 512;
 static constexpr float BERT_LN_EPS = 1e-12f;
+
+// paged kv cache sizing
+// one sequence needs at most ceil(max_seq/BLOCK_SIZE) blocks in its block table
+static constexpr int BERT_MAX_BLOCKS_PER_SEQ = (BERT_MAX_SEQ + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
 // these are per layer weight pointers
 
@@ -176,14 +180,7 @@ extern void launch_residual_add(
 extern void launch_layernorm_inplace(
     float *, const float *, const float *, int, int, float, cudaStream_t);
 
-extern void launch_append_kv(
-    const float *,
-    const float *,
-    KVCache &, int, cudaStream_t);
-
-extern void launch_decode_attention(
-    const float *,
-    KVCache &, int, float *, cudaStream_t);
+// launch_paged_append_kv and launch_paged_decode_attention are declared in paged_kv_cache.cuh
 
 extern void launch_argmax(float *, int *, int, int, cudaStream_t);
 
@@ -192,27 +189,30 @@ extern void launch_argmax(float *, int *, int, int, cudaStream_t);
 class BertTinyEngine
 {
 public:
-    explicit BertTinyEngine(ModelWeights weights, int batch = 1, cudaStream_t stream = 0) : weights_(std::move(weights)), kv_cache_(BERT_NUM_LAYERS, batch, BERT_H, BERT_MAX_SEQ, BERT_D_HEAD), workspace_(batch, BERT_D, BERT_VOCAB, BERT_MLP_DIM), batch_(batch), stream_(stream), seq_pos_(0)
+    // the pool holds every sequence at full length: batch * BERT_MAX_BLOCKS_PER_SEQ blocks
+    // +1 because block 0 is the null sentinel and is never handed out
+    explicit BertTinyEngine(ModelWeights weights, int batch = 1, cudaStream_t stream = 0) : weights_(std::move(weights)), kv_cache_(BERT_NUM_LAYERS, batch * BERT_MAX_BLOCKS_PER_SEQ + 1, BERT_H, BERT_D_HEAD, batch, BERT_MAX_BLOCKS_PER_SEQ), workspace_(batch, BERT_D, BERT_VOCAB, BERT_MLP_DIM), batch_(batch), stream_(stream), seq_pos_(0)
 
     {
     }
 
+    // returns every physical block to the free list and zeroes the sequence lengths
     void reset()
     {
-        kv_cache_.reset();
+        kv_cache_.reset(stream_);
         seq_pos_ = 0;
     }
 
     // run one decode step
     int forward_decode_step(int token_id);
 
-    const KVCache &kv_cache() const { return kv_cache_; }
+    const PagedKVCache &kv_cache() const { return kv_cache_; }
     const DecodeWorkspace &workspace() const { return workspace_; }
     int seq_pos() const { return seq_pos_; }
 
 private:
     ModelWeights weights_;
-    KVCache kv_cache_;
+    PagedKVCache kv_cache_;
     DecodeWorkspace workspace_;
     int batch_;
     cudaStream_t stream_;
